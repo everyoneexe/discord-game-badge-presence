@@ -17,33 +17,45 @@ Rich Presence and telemetry simulation scripts for Discord's beta profile badges
 
 | Badge | Max Tier Target | Recommended Command |
 | --- | --- | --- |
-| **Game Variety (Sampler)** | **100+ Games** (Universalist / Mythic) | Run `multi-game-presence.js` (claims 125 fresh games) |
-| **Game Time (Dedicated)** | **5,000 Hours** (Max Badge Ceiling) | Run `game-time-presence.js` (boosts 5,000 hours in 1 shot) |
+| **Game Variety (Sampler)** | **100+ Games** (Universalist / Mythic) | Run `multi-game-presence.js` |
+| **Game Time (Dedicated)** | **5,000 Hours** (Max Badge Ceiling) | Run `game-time-presence.js` |
 
 ---
 
 ## Features
 
-- **Game Variety (Sampler):** Fetches 10,000+ win32 games directly from Discord's official CDN list (`cdn.discordapp.com/detectables/games.json`).
-- **Game Time (Dedicated):** Boosts hours directly via telemetry (`boost(5000)`) up to the 5,000-hour max tier.
-- **Duplicate Prevention:** Tracks claimed game IDs in `localStorage` (`__multiGamePresence_claimed_ids`) to ensure new games are prioritized on each run.
-- **Rate-Limit Resilience:** Exponential backoff and retry handling for HTTP 429 responses.
-- **No Dependencies:** Pure JavaScript meant to run directly in the Discord Desktop console (<kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd>).
-- **Safe In-Memory Execution:** Never writes tokens or credentials to disk.
+- **Game Variety (Sampler):** Fetches detectable games from Discord's official CDN list (`cdn.discordapp.com/detectables/games.json`).
+- **Game Time (Dedicated):** Submits playtime telemetry through the `boost()` function, with a configurable target of up to 5,000 hours.
+- **Rich Presence Simulation:** Modifies Discord's local activity state to display a detectable game as currently being played.
+- **Duplicate Prevention:** Tracks claimed game IDs in `localStorage` (`__multiGamePresence_claimed_ids`) so previously submitted games can be skipped.
+- **Rate-Limit Handling:** Includes retry handling for HTTP 429 responses.
+- **No Dependencies:** Pure JavaScript intended to run in the Discord Desktop console.
+- **In-Memory Execution:** Does not intentionally write Discord tokens or credentials to disk.
+
+### How the modified presence script differs
+
+The modified script is based on the original presence-and-telemetry approach, but changes how games are submitted. Instead of claiming a large batch of games at once, it submits **one game per hour, with one hour assigned to each game**. It also simulates playing a game in Discord by updating the local Rich Presence state and rotating the displayed game.
+
+The original script also includes Rich Presence simulation; the main difference is the playtime submission strategy and timing.
+
+**In short:** The modified version spreads submissions out over time, while the original uses bulk claims. Displaying a game in Rich Presence does not, by itself, confirm that Discord has credited any playtime.
 
 ---
 
 ## Quick Start
 
 1. Open Discord Desktop and press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>I</kbd> (or <kbd>Cmd</kbd> + <kbd>Option</kbd> + <kbd>I</kbd> on macOS) to open DevTools.
+
    > [!TIP]
    > If DevTools doesn't open on Discord Stable, enable it in `%appdata%/discord/settings.json` (`~/.config/discord/settings.json` on Linux) by adding `"DANGEROUS_ENABLE_DEVTOOLS_ONLY_ENABLE_IF_YOU_KNOW_WHAT_YOU_ARE_DOING": true`, or use Discord Canary / PTB / Vencord.
+
 2. Go to the **Console** tab.
 3. Paste the contents of either script and press <kbd>Enter</kbd>:
-   - [`multi-game-presence.js`](multi-game-presence.js) — Claims games for the **Game Variety** badge (default: 125 games).
-   - [`game-time-presence.js`](game-time-presence.js) — Claims playtime for the **Game Time** badge (default: 5,000 hours).
 
-*(Run only one script at a time to prevent store conflicts.)*
+   - [`multi-game-presence.js`](multi-game-presence.js) — Handles game presence and Game Variety telemetry submissions.
+   - [`game-time-presence.js`](game-time-presence.js) — Handles Game Time telemetry submissions.
+
+*Run only one script at a time to prevent store conflicts.*
 
 ---
 
@@ -70,10 +82,10 @@ window.__multiGamePresence.stop();
 ### 2. Game Time Badge (`game-time-presence.js`)
 
 ```js
-// Boost playtime hours in a single verified telemetry session:
+// Submit a playtime target in one session:
 await window.__gameTimePresence.boost(5000);
 
-// Check credited hours in this session:
+// Check hours reported as accepted during this session:
 window.__gameTimePresence.creditedHours;
 
 // Stop game time presence:
@@ -85,14 +97,18 @@ window.__gameTimePresence.stop();
 ## FAQ
 
 ### How long does it take for badges to update?
-**It typically takes 1 to 2 days.**  
-Discord processes telemetry events through an asynchronous backend aggregation pipeline (Kafka/ClickHouse). While initial games may show up within a few minutes or after reloading the client (<kbd>Ctrl</kbd> + <kbd>R</kbd>), the full batch can take 24–48 hours to reflect on your profile badge. Avoid resubmitting the same games while the queue is processing.
+
+Badge updates may take time to appear. A successful HTTP response only means the request was accepted by the endpoint; it does **not** prove that Discord has credited the playtime or updated the badge. Actual processing times and eligibility rules are controlled by Discord and may change.
 
 ### Does this interact with Steam or game files?
-No. Everything happens purely in-memory inside the Discord client. It does not launch games, modify Steam playtime, interact with VAC, or write to your filesystem.
+
+No. These scripts do not launch games, modify Steam playtime, or interact with VAC. They operate within the Discord client.
 
 ### How do I stop and clean up?
-Call `window.__multiGamePresence.stop()` or `window.__gameTimePresence.stop()`. Reloading Discord (<kbd>Ctrl</kbd> + <kbd>R</kbd>) clears all in-memory changes and restores standard client state.
+
+Call `window.__multiGamePresence.stop()` or `window.__gameTimePresence.stop()`, depending on which script is running.
+
+Reloading Discord (<kbd>Ctrl</kbd> + <kbd>R</kbd>) clears in-memory changes and restores the client's local state.
 
 ---
 

@@ -1,386 +1,673 @@
 (async () => {
     "use strict";
 
-    if (typeof webpackChunkdiscord_app === "undefined") {
-        console.error("[Game Time] Discord desktop client required.");
+    const LOCK = "__multiGamePresence";
+    const GAMES_CDN_URL = "https://cdn.discordapp.com/detectables/games.json";
+    const MIN_CHANGE_MS = 60 * 60 * 1000;
+    const MAX_CHANGE_MS = 60 * 60 * 1000;
+    const AUTO_CLAIM = true;
+    const AUTO_CLAIM_COUNT = 125; // Infinity = every win32 game in the CDN list
+    const AUTO_CLAIM_HOURS = 1;
+    const BATCH_GAMES = 5;
+    const BATCH_DELAY_MS = 4000;
+    const STAGGER_MINUTES = 25;
+
+    const CLIENT_VERSION = "1.0.9253";
+    const CLIENT_BUILD_NUMBER = 594031;
+    const NATIVE_BUILD_NUMBER = 88414;
+    const OS_VERSION = "10.0.26200";
+    const MACHINE_GUID = "b5a79402-959c-4861-a579-2821dfbb3c2b";
+    const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) discord/1.0.9253 Chrome/148.0.7778.280 " +
+        "Electron/42.7.1 Safari/537.36";
+
+    if (window[LOCK]) {
+        console.warn("[Multi Game Presence] Already running. To stop: window.__multiGamePresence.stop()");
         return;
     }
+    window[LOCK] = { loading: true };
 
-    const INSTANCE_KEY = "__gameTimePresence";
-    const previous = window[INSTANCE_KEY];
-    if (previous?.stop) {
-        console.warn("[Game Time] Replacing the previous instance.");
-        try { previous.stop(); } catch (_) {}
-    }
-    window[INSTANCE_KEY] = { loading: true };
-
-    const CONFIG = Object.freeze({
-        totalHours: 6000,
-        games: 250,
-        batchSize: 25,
-        delayMs: 450,
-        wobble: false,
-        dryRun: false
-    });
-
-    const CATALOG_URL = "https://cdn.discordapp.com/detectables/games.json";
-
-    const uuid = () => crypto.randomUUID();
+    const uuid = () => (crypto?.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+    const isLinux = /Linux/i.test(navigator.userAgent);
+    const basename = value => String(value ?? "").split(/[\\/]/).pop();
+    const b64utf8 = value => {
+        const bytes = new TextEncoder().encode(value);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        return btoa(binary);
+    };
     const sha256 = async value => new Uint8Array(
         await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))
     );
-    const wait = seconds => new Promise(resolve => setTimeout(resolve, seconds * 1000));
 
-    function webpackRequire() {
-        const requireFn = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]);
+    function getWebpackRequire() {
+        if (window.Vencord?.Webpack?.wreq?.c) return window.Vencord.Webpack.wreq;
+        if (typeof webpackChunkdiscord_app === "undefined") return null;
+        let req;
+        webpackChunkdiscord_app.push([[Symbol("multi-game-presence")], {}, incoming => {
+            if (Object.keys(incoming?.c ?? {}).length > Object.keys(req?.c ?? {}).length) req = incoming;
+        }]);
         webpackChunkdiscord_app.pop();
-        return requireFn;
+        return req;
     }
 
-    const HTTP_METHODS = ["get", "post", "del"];
-
-    function isHttpClient(candidate) {
-        return candidate != null && HTTP_METHODS.every(method => typeof candidate[method] === "function");
-    }
-
-    function exportedValues(value) {
-        if (!value || (typeof value !== "object" && typeof value !== "function")) return [];
-        return [value, value.default, ...Object.values(value)];
-    }
-
-    function findHttpClient(requireFn) {
-        for (const [id, factory] of Object.entries(requireFn?.m ?? {})) {
-            let source = "";
+    function collectExports(req) {
+        return Object.values(req?.c ?? {}).flatMap(module => {
             try {
-                source = typeof factory === "function" ? factory.toString() : "";
-            } catch (_) {}
-            if (!source.includes("HTTPUtils")) continue;
-            try {
-                const client = exportedValues(requireFn(id)).find(isHttpClient);
-                if (client) return client;
-            } catch (_) {}
-        }
-        for (const cached of Object.values(requireFn?.c ?? {})) {
-            try {
-                const client = exportedValues(cached?.exports).find(isHttpClient);
-                if (client) return client;
-            } catch (_) {}
-        }
-        return null;
-    }
-
-    async function fingerprintFor(userId) {
-        const machineId = uuid();
-        const header = await sha256("pe_header_" + userId);
-        const machine = await sha256(machineId + userId);
-        const sections = await sha256("pe_section_" + userId);
-        const certificate = await sha256("pe_cert_" + userId);
-        const mask = await sha256(userId + "https://discord.com/careers");
-
-        const binary = new Uint8Array(146);
-        const writer = new DataView(binary.buffer);
-        binary[0] = 1;
-        binary[1] = 1;
-        writer.setBigUint64(2, 65432100n, true);
-        writer.setUint32(10, 1690000000, true);
-        writer.setUint32(14, 0x02500000, true);
-        binary.set(header, 18);
-        binary.set(machine, 50);
-        binary.set(sections, 82);
-        binary.set(certificate, 114);
-
-        for (let i = 1; i < binary.length; i++) {
-            binary[i] ^= mask[(i - 1) & 31];
-        }
-
-        let str = "";
-        for (let i = 0; i < binary.length; i++) str += String.fromCharCode(binary[i]);
-        return btoa(str);
-    }
-
-    function normalizeGame(app) {
-        if (app?.id == null) return null;
-        const winExe = app?.executables?.find(entry => entry?.os === "win32" && entry?.name);
-        const exeName = winExe
-            ? winExe.name.replace(/^>/, "")
-            : (!app.executables || app.executables.length === 0)
-                ? `${(app.name || "game").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "game"}.exe`
-                : null;
-        if (!exeName) return null;
-        return {
-            id: String(app.id),
-            name: app?.name ?? "Unknown",
-            exe: exeName
-        };
-    }
-
-    function shuffle(items) {
-        for (let i = items.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [items[i], items[j]] = [items[j], items[i]];
-        }
-        return items;
-    }
-
-    function sessionEvents(game, baseMs, fingerprint, state) {
-        const drift = CONFIG.wobble ? 1 + (Math.random() * 0.06 - 0.03) : 1;
-        const durationMs = Math.max(360000, Math.round(baseMs * drift));
-        const sessionId = uuid();
-        const now = Date.now();
-        const start = Math.max(0, now - durationMs);
-
-        const launch = {
-            client_track_timestamp: now,
-            client_heartbeat_session_id: state.heartbeat,
-            game: game.name,
-            game_id: game.id,
-            verified: true,
-            elevated: false,
-            is_launcher: false,
-            game_platform: "desktop",
-            detection_method: "verified_game",
-            is_overlay_enabled: false,
-            is_overlay_game_enabled: true,
-            is_overlay_game_source: "OOP_DEFAULT_DATABASE",
-            fullscreen_type: "UNKNOWN",
-            hardware_display_count: 1,
-            overlay_method: "Disabled",
-            activity_status_enabled: true,
-            activity_status_shared_guilds: [],
-            current_user_status: "online",
-            game_detection_enabled: true,
-            executable_path: game.exe,
-            voice_channel_id: null,
-            voice_channel_type: null,
-            voice_channel_bitrate: null,
-            voice_channel_guild_id: null,
-            hidden_by_distributor: false,
-            game_metadata: null,
-            executable_fingerprint: fingerprint,
-            client_performance_cpu: null,
-            client_performance_memory: null,
-            cpu_core_count: null,
-            accessibility_features: 0,
-            rendered_locale: "en-US",
-            launch_signature: state.signature,
-            client_rtc_state: null,
-            client_app_state: "focused",
-            client_send_timestamp: now
-        };
-
-        const events = [
-            {
-                type: "running_game_heartbeat",
-                properties: {
-                    client_track_timestamp: start,
-                    client_heartbeat_session_id: state.heartbeat,
-                    game_id: game.id,
-                    game_name: game.name,
-                    game_metadata: null,
-                    game_executable: game.exe,
-                    game_detection_enabled: true,
-                    initial_heartbeat: true,
-                    final_heartbeat: false,
-                    game_session_id: sessionId,
-                    duration_tracked_ms: 0,
-                    rtc_connection_id: null,
-                    media_session_id: null,
-                    launch_signature: state.signature,
-                    client_app_state: "focused",
-                    client_send_timestamp: start
-                }
-            },
-            { type: "launch_game", properties: launch },
-            {
-                type: "running_game_heartbeat",
-                properties: {
-                    client_track_timestamp: now,
-                    client_heartbeat_session_id: state.heartbeat,
-                    game_id: game.id,
-                    game_name: game.name,
-                    game_metadata: null,
-                    game_executable: game.exe,
-                    game_detection_enabled: true,
-                    initial_heartbeat: false,
-                    final_heartbeat: true,
-                    game_session_id: sessionId,
-                    duration_tracked_ms: durationMs,
-                    rtc_connection_id: null,
-                    media_session_id: null,
-                    launch_signature: state.signature,
-                    client_app_state: "focused",
-                    client_send_timestamp: now
-                }
+                const exp = module?.exports;
+                if (!exp) return [];
+                return [exp, exp.default, ...(typeof exp === "object" ? Object.values(exp) : [])];
+            } catch (_) {
+                return [];
             }
-        ];
-
-        for (const event of events) {
-            event.properties.event_sequence_number = ++state.sequence;
-        }
-        return { events, hours: durationMs / 3600000 };
+        }).filter(Boolean);
     }
 
-    async function getAuthContext(client) {
-        if (!client) throw new Error("Discord's internal HTTP client could not be located.");
-        const response = await client.get({ url: "/users/@me", query: { with_analytics_token: true } });
-        const profile = response?.body ?? {};
-        const analyticsToken = profile.analytics_token;
-        const userId = profile.id == null ? "" : String(profile.id);
-        const username = profile.username || "user";
-        if (!analyticsToken) throw new Error("analytics_token is missing from this session.");
-        if (!/^\d+$/.test(userId)) throw new Error("Discord user ID could not be resolved.");
-        return {
-            analyticsToken,
-            username,
-            fingerprint: await fingerprintFor(userId)
-        };
-    }
-
-    async function getCatalog(client) {
-        let apps = null;
+    function findStore(exports, name) {
+        const origWarn = console.warn;
         try {
-            const response = await client?.get({ url: "/applications/detectable" });
-            const payload = response?.body;
-            apps = Array.isArray(payload) ? payload : payload?.applications;
-        } catch (_) {}
-        if (!Array.isArray(apps)) {
-            try {
-                const response = await fetch(CATALOG_URL);
-                if (response.ok) apps = await response.json();
-            } catch (_) {}
-        }
-        if (!Array.isArray(apps)) throw new Error("The detectable-game catalog is unavailable.");
-
-        const unique = new Map();
-        for (const app of apps) {
-            const game = normalizeGame(app);
-            if (game && !unique.has(game.id)) unique.set(game.id, game);
-        }
-        if (unique.size === 0) throw new Error("No detectable games were found.");
-        return [...unique.values()];
-    }
-
-    async function sendBatch(events, context) {
-        if (CONFIG.dryRun) return true;
-        try {
-            // The client attaches auth and super-properties headers.
-            const response = await context.client.post({
-                url: "/science",
-                body: { token: context.analyticsToken, events }
+            console.warn = () => {};
+            return exports.find(value => {
+                try {
+                    return value && typeof value === "object" &&
+                        (value.getName?.() === name || value.__proto__?.constructor?.displayName === name);
+                } catch (_) {
+                    return false;
+                }
             });
-            if (response?.ok || response?.status === 200 || response?.status === 204) return true;
-            if (response?.status === 429) {
-                console.warn("[Game Time] Rate limited; cooling down 5s.");
-                await wait(5);
-            }
-            return false;
-        } catch (error) {
-            const status = error?.status ?? error?.statusCode;
-            if (status === 429) {
-                console.warn("[Game Time] Rate limited; cooling down 5s.");
-                await wait(5);
-            }
-            return false;
-        }
-    }
-
-    const state = {
-        heartbeat: uuid(),
-        signature: uuid(),
-        sequence: 0
-    };
-
-    let credited = 0;
-    let running = false;
-    let stopped = false;
-
-    async function boost(totalHours = CONFIG.totalHours, gameCount = CONFIG.games) {
-        if (stopped) return 0;
-        if (running) {
-            console.warn("[Game Time] A boost is already running.");
-            return 0;
-        }
-        if (!Number.isFinite(totalHours) || totalHours <= 0) {
-            console.warn("[Game Time] Invalid hour target.");
-            return 0;
-        }
-        running = true;
-        try {
-            const requireFn = webpackRequire();
-            if (!requireFn?.c) throw new Error("Discord's webpack registry was not found.");
-            const client = findHttpClient(requireFn);
-            if (!client) throw new Error("Discord's internal HTTP client could not be located.");
-
-            console.log("[Game Time] Loading the detectable-game catalog...");
-            const catalog = shuffle(await getCatalog(client));
-            const selected = catalog.slice(0, Math.min(gameCount, catalog.length));
-            const hoursPerGame = totalHours / selected.length;
-            const baseDurationMs = Math.round(hoursPerGame * 3600 * 1000);
-
-            const context = { ...(await getAuthContext(client)), client };
-            console.log(`[Game Time] Connected as ${context.username} | target: ${totalHours}h across ${selected.length} games (~${hoursPerGame.toFixed(1)}h/game)`);
-            if (CONFIG.dryRun) console.warn("[Game Time] Dry-run mode is ON — no data will be sent.");
-            if (stopped) return 0;
-
-            let forgedCount = 0;
-            const totalBatches = Math.ceil(selected.length / CONFIG.batchSize);
-
-            for (let offset = 0; offset < selected.length; offset += CONFIG.batchSize) {
-                if (stopped) break;
-                const chunk = selected.slice(offset, offset + CONFIG.batchSize);
-                const allEvents = [];
-                let chunkHours = 0;
-
-                for (const game of chunk) {
-                    const result = sessionEvents(game, baseDurationMs, context.fingerprint, state);
-                    allEvents.push(...result.events);
-                    chunkHours += result.hours;
-                }
-
-                const batchNum = Math.floor(offset / CONFIG.batchSize) + 1;
-                const accepted = await sendBatch(allEvents, context);
-
-                if (accepted) {
-                    forgedCount += chunk.length;
-                    credited += chunkHours;
-                    const tag = CONFIG.dryRun ? "[dry-run] " : "";
-                    console.log(`[Game Time] ${tag}Batch ${batchNum}/${totalBatches} accepted (+${chunkHours.toFixed(1)}h, total ${credited.toFixed(0)}h)`);
-                } else {
-                    console.warn(`[Game Time] Batch ${batchNum}/${totalBatches} was rejected.`);
-                }
-
-                if (offset + CONFIG.batchSize < selected.length && !stopped) {
-                    const jitter = CONFIG.delayMs + Math.floor((Math.random() - 0.5) * 150);
-                    await wait(Math.max(100, jitter) / 1000);
-                }
-            }
-
-            if (credited > 0) {
-                console.log(`[Game Time] Done: ${forgedCount}/${selected.length} games | ${credited.toFixed(0)}h accepted. Badge updates may take 24-48h.`);
-            }
-            return credited;
         } finally {
-            running = false;
+            console.warn = origWarn;
         }
     }
 
-    function stop() {
-        if (stopped) return;
-        stopped = true;
-        delete window[INSTANCE_KEY];
-        console.log("[Game Time] Stopped.");
+    function findDispatcher(exports) {
+        const origWarn = console.warn;
+        try {
+            console.warn = () => {};
+            return exports.find(value => value && typeof value.dispatch === "function" &&
+                typeof value.subscribe === "function" && value._subscriptions);
+        } finally {
+            console.warn = origWarn;
+        }
     }
 
-    window[INSTANCE_KEY] = { boost, stop, get creditedHours() { return credited; } };
-    window.addEventListener("pagehide", stop, { once: true });
+    try {
+        const req = getWebpackRequire();
+        if (!req?.c) throw new Error("Discord Webpack registry was not found.");
+        const exports = collectExports(req);
+        const runStore = findStore(exports, "RunningGameStore");
+        const dispatcher = findDispatcher(exports);
+        if (!runStore || !dispatcher) throw new Error("RunningGameStore/Dispatcher was not found.");
+        const detectableStore = findStore(exports, "DetectableGameStore");
+        const authStore = findStore(exports, "AuthenticationStore");
+        const userStore = findStore(exports, "UserStore");
 
-    console.log("[Game Time] Ready. Auto-boost is starting...");
-    console.log(`[Game Time] Manual: await window.__gameTimePresence.boost(${CONFIG.totalHours}, ${CONFIG.games})`);
-    console.log("[Game Time] Stop: window.__gameTimePresence.stop()");
+        function parseGames(list) {
+            const seen = new Set();
+            const games = [];
+            for (const raw of list ?? []) {
+                const id = String(raw?.id ?? "");
+                if (!/^\d+$/.test(id) || seen.has(id)) continue;
+                const executables = Array.isArray(raw?.executables) ? raw.executables : [];
+                const win = executables.find(entry => entry?.os === "win32" && entry?.name);
+                if (!win) continue;
+                const linux = executables.find(entry => entry?.os === "linux" && entry?.name);
+                seen.add(id);
+                games.push({
+                    name: String(raw?.name ?? "Unknown"),
+                    id,
+                    win_exe: String(win.name).replace(/>/g, ""),
+                    linux_exe: linux ? String(linux.name).replace(/>/g, "") : ""
+                });
+            }
+            return games;
+        }
 
-    setTimeout(() => {
-        boost(CONFIG.totalHours, CONFIG.games).catch(error =>
-            console.warn(`[Game Time] Boost failed: ${error.message}`)
-        );
-    }, 1200);
+        async function loadGames() {
+            console.log("[Multi Game Presence] Loading detectable games from the Discord CDN...");
+            try {
+                const res = await fetch(GAMES_CDN_URL, { cache: "no-store" });
+                if (!res.ok) throw new Error(`games.json returned ${res.status}`);
+                const games = parseGames(await res.json());
+                if (games.length) {
+                    console.log(`[Multi Game Presence] Loaded ${games.length} win32 games from the CDN.`);
+                    return games;
+                }
+            } catch (err) {
+                console.warn(`[Multi Game Presence] CDN game list failed: ${err.message}`);
+            }
+            try {
+                const games = parseGames(detectableStore?.getDetectableGames?.() ?? []);
+                if (games.length) {
+                    console.log(`[Multi Game Presence] Loaded ${games.length} win32 games from DetectableGameStore.`);
+                    return games;
+                }
+            } catch (_) {}
+            throw new Error("Could not load a detectable game list.");
+        }
+
+        const GAMES = await loadGames();
+        if (GAMES.length < 100) throw new Error("Detectable game list is too small.");
+
+        function getToken() {
+            try {
+                const token = authStore?.getToken?.();
+                if (token && typeof token === "string") return token;
+            } catch (_) {}
+            const origWarn = console.warn;
+            try {
+                console.warn = () => {};
+                for (const exp of exports) {
+                    try {
+                        if (exp && typeof exp.getToken === "function" && exp.getName?.() === "AuthenticationStore") {
+                            const token = exp.getToken();
+                            if (token && typeof token === "string") return token;
+                        }
+                    } catch (_) {}
+                }
+            } finally {
+                console.warn = origWarn;
+            }
+            return null;
+        }
+
+        function getUserId(token) {
+            try {
+                const uid = userStore?.getCurrentUser?.()?.id || authStore?.getId?.();
+                if (uid && /^\d+$/.test(uid)) return String(uid);
+            } catch (_) {}
+            try {
+                const part = String(token ?? "").split(".")[0];
+                if (part && part !== "mfa") {
+                    const pad = "=".repeat((4 - (part.length % 4)) % 4);
+                    const decoded = atob(part + pad);
+                    if (/^\d+$/.test(decoded)) return decoded;
+                }
+            } catch (_) {}
+            return "";
+        }
+
+        async function generateFingerprint(userId) {
+            const out = new Uint8Array(146);
+            out[0] = 1;
+            out[1] = 3;
+            const view = new DataView(out.buffer);
+            view.setUint32(2, 45829120, true);
+            view.setUint32(6, 0, true);
+            view.setUint32(10, 1700000000, true);
+            view.setUint32(14, 50000000, true);
+            out.set(await sha256("header"), 18);
+            out.set(await sha256(MACHINE_GUID + userId), 50);
+            out.set(await sha256("sections"), 82);
+            out.set(await sha256("cert"), 114);
+            const key = await sha256(userId + "https://discord.com/careers");
+            for (let i = 1; i < out.length; i++) out[i] ^= key[(i - 1) & 31];
+            let binary = "";
+            for (let i = 0; i < out.length; i++) binary += String.fromCharCode(out[i]);
+            return btoa(binary);
+        }
+
+        function buildSuperProps(launchSignature, heartbeatSession, clientLaunchId) {
+            return b64utf8(JSON.stringify({
+                os: "Windows",
+                browser: "Discord Client",
+                release_channel: "stable",
+                client_version: CLIENT_VERSION,
+                os_version: OS_VERSION,
+                os_arch: "x64",
+                app_arch: "x64",
+                system_locale: "en-US",
+                has_client_mods: false,
+                browser_user_agent: USER_AGENT,
+                browser_version: "42.7.1",
+                os_sdk_version: "26200",
+                client_build_number: CLIENT_BUILD_NUMBER,
+                native_build_number: NATIVE_BUILD_NUMBER,
+                client_event_source: null,
+                client_app_state: "focused",
+                client_launch_id: clientLaunchId,
+                launch_signature: launchSignature,
+                client_heartbeat_session_id: heartbeatSession
+            }));
+        }
+
+        const launchSignature = uuid();
+        const heartbeatSession = uuid();
+        const clientLaunchId = uuid();
+        const superProps = buildSuperProps(launchSignature, heartbeatSession, clientLaunchId);
+        let auth = null;
+
+        async function getAnalyticsToken(token) {
+            try {
+                const res = await fetch("/api/v9/users/@me?with_analytics_token=true", {
+                    headers: {
+                        "authorization": token,
+                        "x-super-properties": superProps
+                    }
+                });
+                if (!res.ok) return null;
+                const data = await res.json();
+                return data.analytics_token ?? null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        async function prepareAuth() {
+            if (auth) return auth;
+            const token = getToken();
+            if (!token) throw new Error("Discord token could not be found.");
+            const userId = getUserId(token);
+            if (!userId) throw new Error("Discord user ID could not be decoded.");
+            const analyticsToken = await getAnalyticsToken(token);
+            if (!analyticsToken) throw new Error("analytics_token could not be retrieved.");
+            const fingerprint = await generateFingerprint(userId);
+            auth = { token, userId, analyticsToken, fingerprint, superProps };
+            return auth;
+        }
+
+        let seq = 0;
+        const nextSeq = () => ++seq;
+
+        const buildSessionEvents = (game, durationMs, fingerprint, gameIndex = 0) => {
+            const sessionId = uuid();
+            const offsetMs = gameIndex * (STAGGER_MINUTES * 60 * 1000);
+            const now = Date.now() - offsetMs;
+            const start = Math.max(0, now - durationMs);
+            const winExe = game.win_exe || `${game.name.toLowerCase().replace(/[^a-z0-9]+/g, "")}.exe`;
+
+            const jitter = Math.floor(Math.random() * 450) + 120;
+            const launchProps = {
+                client_track_timestamp: start + jitter,
+                client_heartbeat_session_id: heartbeatSession,
+                event_sequence_number: nextSeq(),
+                game: game.name,
+                game_id: game.id,
+                verified: true,
+                elevated: false,
+                is_launcher: false,
+                game_platform: "desktop",
+                detection_method: "verified_game",
+                is_overlay_enabled: false,
+                is_overlay_game_enabled: true,
+                is_overlay_game_source: "OOP_DEFAULT_DATABASE",
+                fullscreen_type: "UNKNOWN",
+                hardware_display_count: 1,
+                overlay_method: "Disabled",
+                activity_status_enabled: true,
+                activity_status_shared_guilds: [],
+                current_user_status: "online",
+                game_detection_enabled: true,
+                executable_path: winExe,
+                voice_channel_id: null,
+                voice_channel_type: null,
+                voice_channel_bitrate: null,
+                voice_channel_guild_id: null,
+                hidden_by_distributor: false,
+                game_metadata: null,
+                executable_fingerprint: fingerprint,
+                client_performance_cpu: null,
+                client_performance_memory: null,
+                cpu_core_count: null,
+                accessibility_features: 0,
+                rendered_locale: "en-US",
+                launch_signature: launchSignature,
+                client_rtc_state: null,
+                client_app_state: "focused",
+                client_send_timestamp: start + jitter
+            };
+
+            return [
+                {
+                    type: "running_game_heartbeat",
+                    properties: {
+                        client_track_timestamp: start,
+                        client_heartbeat_session_id: heartbeatSession,
+                        event_sequence_number: nextSeq(),
+                        game_id: game.id,
+                        game_name: game.name,
+                        game_metadata: null,
+                        game_executable: winExe,
+                        game_detection_enabled: true,
+                        initial_heartbeat: true,
+                        final_heartbeat: false,
+                        game_session_id: sessionId,
+                        duration_tracked_ms: 0,
+                        rtc_connection_id: null,
+                        media_session_id: null,
+                        launch_signature: launchSignature,
+                        client_app_state: "focused",
+                        client_send_timestamp: start
+                    }
+                },
+                {
+                    type: "launch_game",
+                    properties: launchProps
+                },
+                {
+                    type: "running_game_heartbeat",
+                    properties: {
+                        client_track_timestamp: now,
+                        client_heartbeat_session_id: heartbeatSession,
+                        event_sequence_number: nextSeq(),
+                        game_id: game.id,
+                        game_name: game.name,
+                        game_metadata: null,
+                        game_executable: winExe,
+                        game_detection_enabled: true,
+                        initial_heartbeat: false,
+                        final_heartbeat: true,
+                        game_session_id: sessionId,
+                        duration_tracked_ms: durationMs,
+                        rtc_connection_id: null,
+                        media_session_id: null,
+                        launch_signature: launchSignature,
+                        client_app_state: "focused",
+                        client_send_timestamp: now
+                    }
+                }
+            ];
+        };
+
+        async function postScienceEvents(events, currentAuth, retry = 0) {
+            try {
+                const res = await fetch("/api/v9/science", {
+                    method: "POST",
+                    headers: {
+                        "accept": "*/*",
+                        "accept-language": "en-US",
+                        "authorization": currentAuth.token,
+                        "content-type": "application/json",
+                        "origin": "https://discord.com",
+                        "referer": "https://discord.com/channels/@me",
+                        "x-super-properties": currentAuth.superProps
+                    },
+                    referrer: "https://discord.com/channels/@me",
+                    body: JSON.stringify({ token: currentAuth.analyticsToken, events })
+                });
+                if (res.status === 204 || res.status === 200) return true;
+                if (res.status === 429 && retry < 3) {
+                    const retryHeader = res.headers.get("retry-after");
+                    const waitSec = retryHeader ? parseFloat(retryHeader) : 2.5;
+                    console.warn(`[Multi Game Presence] Rate limited (429). Retrying in ${waitSec.toFixed(1)}s...`);
+                    await new Promise(r => setTimeout(r, Math.max(waitSec * 1000, 2000)));
+                    return await postScienceEvents(events, currentAuth, retry + 1);
+                }
+                const text = await res.text().catch(() => "");
+                console.warn(`[Multi Game Presence] Science request returned ${res.status}` +
+                    (text ? `: ${text.slice(0, 200)}` : ""));
+                return false;
+            } catch (err) {
+                if (retry < 2) {
+                    await new Promise(r => setTimeout(r, 1500));
+                    return await postScienceEvents(events, currentAuth, retry + 1);
+                }
+                throw err;
+            }
+        }
+
+        const original = {};
+        const patchable = [
+            "getRunningGames", "getGameForPID", "getVisibleGame", "getVisibleRunningGames",
+            "getCandidateGames", "getRunningDiscordApplicationIds"
+        ];
+        for (const key of patchable) {
+            if (typeof runStore[key] === "function") original[key] = runStore[key];
+        }
+        if (!original.getRunningGames || !original.getGameForPID) {
+            throw new Error("Required RunningGameStore methods were not found.");
+        }
+
+        const pid = 45000 + Math.floor(Math.random() * 10000);
+        let index = Math.floor(Math.random() * GAMES.length);
+        let current = null;
+        let timer = null;
+        let stopped = false;
+
+        const buildGame = entry => {
+            const exeName = isLinux
+                ? basename(entry.linux_exe || entry.win_exe)
+                : basename(entry.win_exe);
+            const exePath = isLinux
+                ? `/home/user/.local/share/Steam/steamapps/common/${entry.name}/${exeName}`
+                : `C:\\Program Files (x86)\\Steam\\steamapps\\common\\${entry.name}\\${exeName}`;
+            return {
+                id: entry.id,
+                name: entry.name,
+                pid,
+                pidPath: [pid],
+                processName: entry.name,
+                start: Date.now(),
+                exeName,
+                exePath,
+                cmdLine: exePath,
+                executables: [{ os: isLinux ? "linux" : "win32", name: exeName, is_launcher: false }],
+                windowHandle: 0,
+                fullscreenType: 0,
+                overlay: false,
+                sandboxed: false,
+                hidden: false,
+                isLauncher: false
+            };
+        };
+
+        const realGames = () => (original.getRunningGames.call(runStore) ?? [])
+            .filter(game => game?.pid !== pid);
+        runStore.getRunningGames = () => current ? [...realGames(), current] : realGames();
+        runStore.getGameForPID = value => value === pid && current
+            ? current
+            : original.getGameForPID.call(runStore, value);
+        if (original.getVisibleGame) {
+            runStore.getVisibleGame = () => current ?? original.getVisibleGame.call(runStore);
+        }
+        if (original.getVisibleRunningGames) {
+            runStore.getVisibleRunningGames = () => current
+                ? [...(original.getVisibleRunningGames.call(runStore) ?? []).filter(game => game?.pid !== pid), current]
+                : original.getVisibleRunningGames.call(runStore);
+        }
+        if (original.getCandidateGames) {
+            runStore.getCandidateGames = () => current
+                ? [...(original.getCandidateGames.call(runStore) ?? []).filter(game => game?.pid !== pid), current]
+                : original.getCandidateGames.call(runStore);
+        }
+        if (original.getRunningDiscordApplicationIds) {
+            runStore.getRunningDiscordApplicationIds = () => {
+                const ids = (original.getRunningDiscordApplicationIds.call(runStore) ?? [])
+                    .filter(id => !current || id !== current.id);
+                return current?.id ? [...ids, current.id] : ids;
+            };
+        }
+
+        const dispatchRemoval = game => {
+            if (!game) return;
+            dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", added: [], removed: [game], games: realGames() });
+            dispatcher.dispatch({ type: "LOCAL_ACTIVITY_UPDATE", socketId: null, pid, activity: null });
+        };
+
+        const activate = entry => {
+            const previous = current;
+            if (previous) dispatchRemoval(previous);
+            current = buildGame(entry);
+            dispatcher.dispatch({
+                type: "RUNNING_GAMES_CHANGE",
+                added: [current],
+                removed: [],
+                games: runStore.getRunningGames()
+            });
+            dispatcher.dispatch({
+                type: "LOCAL_ACTIVITY_UPDATE",
+                socketId: null,
+                pid,
+                activity: {
+                    name: current.name,
+                    type: 0,
+                    application_id: current.id,
+                    details: null,
+                    state: null,
+                    timestamps: { start: current.start },
+                    assets: null
+                }
+            });
+            console.log(`[Multi Game Presence] ${index + 1}/${GAMES.length}: ${current.name} (App ID: ${current.id})`);
+        };
+
+        const scheduleNext = () => {
+            const delay = MIN_CHANGE_MS + Math.floor(Math.random() * (MAX_CHANGE_MS - MIN_CHANGE_MS + 1));
+            timer = setTimeout(() => {
+                next();
+                scheduleNext();
+            }, delay);
+            console.log(`[Multi Game Presence] Next transition in ${Math.round(delay / 1000)} seconds.`);
+        };
+
+        const next = () => {
+            index = (index + 1) % GAMES.length;
+            activate(GAMES[index]);
+        };
+
+        const CLAIMED_KEY = "__multiGamePresence_claimed_ids";
+        function getClaimedSet() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(CLAIMED_KEY) || "[]");
+                return new Set(Array.isArray(saved) ? saved : []);
+            } catch (_) {
+                return new Set();
+            }
+        }
+        function saveClaimedSet(set) {
+            try {
+                localStorage.setItem(CLAIMED_KEY, JSON.stringify(Array.from(set)));
+            } catch (_) {}
+        }
+
+        let isClaiming = false;
+        let claimInterval = null;
+        const claim = async (
+            count = AUTO_CLAIM_COUNT,
+            hours = AUTO_CLAIM_HOURS,
+            delayMs = BATCH_DELAY_MS,
+            batchSize = BATCH_GAMES
+        ) => {
+            if (stopped) return 0;
+            if (isClaiming) {
+                console.warn("[Multi Game Presence] Claim already running. Please wait for the current batch to complete.");
+                return 0;
+            }
+            const total = Math.min(count, GAMES.length);
+            const durationMs = Math.round(hours * 3600 * 1000);
+            if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) {
+                console.warn("[Multi Game Presence] Invalid claim count or hours.");
+                return 0;
+            }
+
+            const claimedSet = getClaimedSet();
+            const unusedGames = GAMES.filter(g => !claimedSet.has(g.id));
+            const targetGames = (unusedGames.length >= total)
+                ? unusedGames.slice(0, total)
+                : [...unusedGames, ...GAMES.filter(g => claimedSet.has(g.id))].slice(0, total);
+
+            console.log(`[Multi Game Presence] Claiming ${targetGames.length} games (${unusedGames.length} unused available, ${hours}h each, ${batchSize}/batch, ${delayMs}ms delay)...`);
+            isClaiming = true;
+            try {
+                const currentAuth = await prepareAuth();
+                if (stopped) return 0;
+                console.log(`[Multi Game Presence] User ID: ${currentAuth.userId}`);
+                console.log("[Multi Game Presence] ✓ Stable executable fingerprint ready.");
+
+                let claimed = 0;
+                for (let i = 0; i < targetGames.length; i += batchSize) {
+                    if (stopped) {
+                        console.warn("[Multi Game Presence] Claim stopped.");
+                        break;
+                    }
+                    const chunk = targetGames.slice(i, i + batchSize);
+                    const events = chunk.flatMap((game, idx) =>
+                        buildSessionEvents(game, durationMs, currentAuth.fingerprint, i + idx)
+                    );
+                    let ok = false;
+                    try {
+                        ok = await postScienceEvents(events, currentAuth);
+                    } catch (err) {
+                        console.warn(`[Multi Game Presence] Batch at ${i} failed: ${err.message}`);
+                    }
+                    if (ok) {
+                        claimed += chunk.length;
+                        for (const g of chunk) claimedSet.add(g.id);
+                        saveClaimedSet(claimedSet);
+                        console.log(`[Multi Game Presence] Progress: ${claimed}/${targetGames.length} games accepted (Total unique claimed: ${claimedSet.size}).`);
+                    } else {
+                        console.warn(`[Multi Game Presence] Batch starting at index ${i} failed.`);
+                    }
+                    if (i + batchSize < targetGames.length && !stopped) {
+                        await new Promise(resolve => setTimeout(resolve, delayMs));
+                    }
+                }
+                console.log(`[Multi Game Presence] Finished! ${claimed}/${targetGames.length} games accepted. Total unique claimed in history: ${claimedSet.size}`);
+                return claimed;
+            } finally {
+                isClaiming = false;
+            }
+        };
+
+        const stop = () => {
+            if (stopped) return;
+            stopped = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (claimInterval) {
+                clearInterval(claimInterval);
+                claimInterval = null;
+            }
+            const previous = current;
+            current = null;
+            for (const [key, fn] of Object.entries(original)) runStore[key] = fn;
+            dispatchRemoval(previous);
+            delete window[LOCK];
+            console.log("[Multi Game Presence] Stopped and store restored.");
+        };
+
+        const resetClaimed = () => {
+            localStorage.removeItem(CLAIMED_KEY);
+            console.log("[Multi Game Presence] Claimed history reset.");
+        };
+
+        window[LOCK] = {
+            stop,
+            next,
+            claim,
+            resetClaimed,
+            get games() { return GAMES.map(game => game.name); },
+            get current() { return current?.name ?? null; },
+            get currentGame() { return current; },
+            get claimedCount() { return getClaimedSet().size; }
+        };
+        window.addEventListener("pagehide", stop, { once: true });
+
+        activate(GAMES[index]);
+        scheduleNext();
+        console.log(`[Multi Game Presence] ${GAMES.length} games loaded.`);
+        console.log("[Multi Game Presence] To stop: window.__multiGamePresence.stop()");
+        if (AUTO_CLAIM) {
+            console.log(`[Multi Game Presence] Auto claim: 1 game/hour, ` +
+                `${AUTO_CLAIM_COUNT === Infinity ? "all" : AUTO_CLAIM_COUNT}/${GAMES.length} total games.`);
+            claim(1, AUTO_CLAIM_HOURS)
+                .catch(err => console.warn(`[Multi Game Presence] Auto claim failed: ${err.message}`));
+            claimInterval = setInterval(() => {
+                if (stopped) return;
+                if (getClaimedSet().size >= AUTO_CLAIM_COUNT) {
+                    console.log("[Multi Game Presence] All games claimed — auto-claim finished.");
+                    clearInterval(claimInterval);
+                    claimInterval = null;
+                    return;
+                }
+                claim(1, AUTO_CLAIM_HOURS)
+                    .catch(err => console.warn(`[Multi Game Presence] Auto claim failed: ${err.message}`));
+            }, 60 * 60 * 1000);
+        }
+    } catch (err) {
+        delete window[LOCK];
+        console.error("[Multi Game Presence]", err);
+    }
 })();
