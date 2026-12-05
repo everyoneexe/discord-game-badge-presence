@@ -25,20 +25,21 @@ Rich Presence and telemetry simulation scripts for Discord's beta profile badges
 ## Features
 
 - **Game Variety (Sampler):** Fetches detectable games from Discord's official CDN list (`cdn.discordapp.com/detectables/games.json`).
-- **Game Time (Dedicated):** Submits playtime telemetry through the `boost()` function, with a configurable target of up to 5,000 hours.
+- **Game Time (Dedicated):** Simulates local game presence and submits hourly playtime telemetry (1 game per hour, 1 hour per game).
 - **Rich Presence Simulation:** Modifies Discord's local activity state to display a detectable game as currently being played.
 - **Duplicate Prevention:** Tracks claimed game IDs in `localStorage` (`__multiGamePresence_claimed_ids`) so previously submitted games can be skipped.
 - **Rate-Limit Handling:** Includes retry handling for HTTP 429 responses.
 - **No Dependencies:** Pure JavaScript intended to run in the Discord Desktop console.
 - **In-Memory Execution:** Does not intentionally write Discord tokens or credentials to disk.
 
-### How the modified presence script differs
+### How the two scripts differ
 
-The modified script is based on the original presence-and-telemetry approach, but changes how games are submitted. Instead of claiming a large batch of games at once, it submits **one game per hour, with one hour assigned to each game**. It also simulates playing a game in Discord by updating the local Rich Presence state and rotating the displayed game.
+Both scripts include local Rich Presence simulation and telemetry submission; the main difference is the submission strategy and timing:
 
-The original script also includes Rich Presence simulation; the main difference is the playtime submission strategy and timing.
+- **`multi-game-presence.js`** claims a batch of games on load (default: 125 games × 1.5 hours) and rotates games every 23–38 minutes.
+- **`game-time-presence.js`** spreads submissions out over time by claiming **one game per hour, with one hour assigned to each game**, and rotates the displayed game hourly.
 
-**In short:** The modified version spreads submissions out over time, while the original uses bulk claims. Displaying a game in Rich Presence does not, by itself, confirm that Discord has credited any playtime.
+**In short:** `game-time-presence.js` spreads submissions out over time, while `multi-game-presence.js` uses bulk claims. Displaying a game in Rich Presence does not, by itself, confirm that Discord has credited any playtime.
 
 ---
 
@@ -82,14 +83,18 @@ window.__multiGamePresence.stop();
 ### 2. Game Time Badge (`game-time-presence.js`)
 
 ```js
-// Submit a playtime target in one session:
-await window.__gameTimePresence.boost(5000);
+// Starts automatically on load: simulates local presence and claims 1 game/hour (1h each)
 
-// Check hours reported as accepted during this session:
-window.__gameTimePresence.creditedHours;
+// Advance Rich Presence to the next game in rotation:
+window.__multiGamePresence.next();
 
-// Stop game time presence:
-window.__gameTimePresence.stop();
+// Inspect active game, claimed count, or reset claimed history:
+window.__multiGamePresence.current;
+window.__multiGamePresence.claimedCount;
+window.__multiGamePresence.resetClaimed();
+
+// Stop game time presence and restore store:
+window.__multiGamePresence.stop();
 ```
 
 ---
@@ -106,7 +111,7 @@ No. These scripts do not launch games, modify Steam playtime, or interact with V
 
 ### How do I stop and clean up?
 
-Call `window.__multiGamePresence.stop()` or `window.__gameTimePresence.stop()`, depending on which script is running.
+Call `window.__multiGamePresence.stop()` to stop the running script and restore `RunningGameStore`.
 
 Reloading Discord (<kbd>Ctrl</kbd> + <kbd>R</kbd>) clears in-memory changes and restores the client's local state.
 

@@ -123,22 +123,25 @@
             return games;
         }
 
+        const MIN_GAMES = 100;
+
         async function loadGames() {
             console.log("[Multi Game Presence] Loading detectable games from the Discord CDN...");
             try {
                 const res = await fetch(GAMES_CDN_URL, { cache: "no-store" });
                 if (!res.ok) throw new Error(`games.json returned ${res.status}`);
                 const games = parseGames(await res.json());
-                if (games.length) {
+                if (games.length >= MIN_GAMES) {
                     console.log(`[Multi Game Presence] Loaded ${games.length} win32 games from the CDN.`);
                     return games;
                 }
+                console.warn(`[Multi Game Presence] CDN game list too small (${games.length}/${MIN_GAMES}), trying DetectableGameStore...`);
             } catch (err) {
                 console.warn(`[Multi Game Presence] CDN game list failed: ${err.message}`);
             }
             try {
                 const games = parseGames(detectableStore?.getDetectableGames?.() ?? []);
-                if (games.length) {
+                if (games.length >= MIN_GAMES) {
                     console.log(`[Multi Game Presence] Loaded ${games.length} win32 games from DetectableGameStore.`);
                     return games;
                 }
@@ -147,7 +150,6 @@
         }
 
         const GAMES = await loadGames();
-        if (GAMES.length < 100) throw new Error("Detectable game list is too small.");
 
         function getToken() {
             try {
@@ -370,6 +372,7 @@
         };
 
         async function postScienceEvents(events, currentAuth, retry = 0) {
+            if (stopped) return false;
             try {
                 const res = await fetch("/api/v9/science", {
                     method: "POST",
@@ -391,6 +394,7 @@
                     const waitSec = retryHeader ? parseFloat(retryHeader) : 2.5;
                     console.warn(`[Multi Game Presence] Rate limited (429). Retrying in ${waitSec.toFixed(1)}s...`);
                     await new Promise(r => setTimeout(r, Math.max(waitSec * 1000, 2000)));
+                    if (stopped) return false;
                     return await postScienceEvents(events, currentAuth, retry + 1);
                 }
                 const text = await res.text().catch(() => "");
@@ -400,6 +404,7 @@
             } catch (err) {
                 if (retry < 2) {
                     await new Promise(r => setTimeout(r, 1500));
+                    if (stopped) return false;
                     return await postScienceEvents(events, currentAuth, retry + 1);
                 }
                 throw err;
@@ -418,7 +423,9 @@
             throw new Error("Required RunningGameStore methods were not found.");
         }
 
-        const pid = 45000 + Math.floor(Math.random() * 10000);
+        const existingPids = new Set((original.getRunningGames.call(runStore) ?? []).map(g => g?.pid));
+        let pid = 45000 + Math.floor(Math.random() * 10000);
+        while (existingPids.has(pid)) pid++;
         let index = Math.floor(Math.random() * GAMES.length);
         let current = null;
         let timer = null;
@@ -451,12 +458,13 @@
             };
         };
 
-        const realGames = () => (original.getRunningGames.call(runStore) ?? [])
-            .filter(game => game?.pid !== pid);
+        const realGames = () => original.getRunningGames.call(runStore) ?? [];
         runStore.getRunningGames = () => current ? [...realGames(), current] : realGames();
-        runStore.getGameForPID = value => value === pid && current
-            ? current
-            : original.getGameForPID.call(runStore, value);
+        runStore.getGameForPID = value => {
+            const real = original.getGameForPID.call(runStore, value);
+            if (real) return real;
+            return value === pid && current ? current : real;
+        };
         if (original.getVisibleGame) {
             runStore.getVisibleGame = () => current ?? original.getVisibleGame.call(runStore);
         }
@@ -512,8 +520,10 @@
         };
 
         const scheduleNext = () => {
+            if (stopped) return;
             const delay = MIN_CHANGE_MS + Math.floor(Math.random() * (MAX_CHANGE_MS - MIN_CHANGE_MS + 1));
             timer = setTimeout(() => {
+                if (stopped) return;
                 next();
                 scheduleNext();
             }, delay);
@@ -521,6 +531,7 @@
         };
 
         const next = () => {
+            if (stopped) return;
             index = (index + 1) % GAMES.length;
             activate(GAMES[index]);
         };
@@ -546,11 +557,16 @@
             count = AUTO_CLAIM_COUNT,
             hours = AUTO_CLAIM_HOURS,
             delayMs = BATCH_DELAY_MS,
-            batchSize = BATCH_GAMES
+            batchSize = BATCH_GAMES,
+            { onlyUnused = false } = {}
         ) => {
             if (stopped) return 0;
-            if (isClaiming) {
-                console.warn("[Multi Game Presence] Claim already running. Please wait for the current batch to complete.");
+            if (!Number.isInteger(batchSize) || batchSize <= 0) {
+                console.warn("[Multi Game Presence] Invalid batchSize: must be a positive integer.");
+                return 0;
+            }
+            if (!Number.isFinite(delayMs) || delayMs < 0) {
+                console.warn("[Multi Game Presence] Invalid delayMs: must be a non-negative number.");
                 return 0;
             }
             const total = Math.min(count, GAMES.length);
@@ -559,12 +575,21 @@
                 console.warn("[Multi Game Presence] Invalid claim count or hours.");
                 return 0;
             }
+            if (isClaiming) {
+                console.warn("[Multi Game Presence] Claim already running. Please wait for the current batch to complete.");
+                return 0;
+            }
 
             const claimedSet = getClaimedSet();
             const unusedGames = GAMES.filter(g => !claimedSet.has(g.id));
-            const targetGames = (unusedGames.length >= total)
+            if (onlyUnused && unusedGames.length === 0) {
+                return 0;
+            }
+            const targetGames = onlyUnused
                 ? unusedGames.slice(0, total)
-                : [...unusedGames, ...GAMES.filter(g => claimedSet.has(g.id))].slice(0, total);
+                : (unusedGames.length >= total)
+                    ? unusedGames.slice(0, total)
+                    : [...unusedGames, ...GAMES.filter(g => claimedSet.has(g.id))].slice(0, total);
 
             console.log(`[Multi Game Presence] Claiming ${targetGames.length} games (${unusedGames.length} unused available, ${hours}h each, ${batchSize}/batch, ${delayMs}ms delay)...`);
             isClaiming = true;
@@ -592,9 +617,10 @@
                     }
                     if (ok) {
                         claimed += chunk.length;
-                        for (const g of chunk) claimedSet.add(g.id);
-                        saveClaimedSet(claimedSet);
-                        console.log(`[Multi Game Presence] Progress: ${claimed}/${targetGames.length} games accepted (Total unique claimed: ${claimedSet.size}).`);
+                        const latestClaimed = getClaimedSet();
+                        for (const g of chunk) latestClaimed.add(g.id);
+                        saveClaimedSet(latestClaimed);
+                        console.log(`[Multi Game Presence] Progress: ${claimed}/${targetGames.length} games accepted (Total unique claimed: ${latestClaimed.size}).`);
                     } else {
                         console.warn(`[Multi Game Presence] Batch starting at index ${i} failed.`);
                     }
@@ -602,7 +628,7 @@
                         await new Promise(resolve => setTimeout(resolve, delayMs));
                     }
                 }
-                console.log(`[Multi Game Presence] Finished! ${claimed}/${targetGames.length} games accepted. Total unique claimed in history: ${claimedSet.size}`);
+                console.log(`[Multi Game Presence] Finished! ${claimed}/${targetGames.length} games accepted. Total unique claimed in history: ${getClaimedSet().size}`);
                 return claimed;
             } finally {
                 isClaiming = false;
@@ -650,21 +676,37 @@
         console.log(`[Multi Game Presence] ${GAMES.length} games loaded.`);
         console.log("[Multi Game Presence] To stop: window.__multiGamePresence.stop()");
         if (AUTO_CLAIM) {
-            console.log(`[Multi Game Presence] Auto claim: 1 game/hour, ` +
-                `${AUTO_CLAIM_COUNT === Infinity ? "all" : AUTO_CLAIM_COUNT}/${GAMES.length} total games.`);
-            claim(1, AUTO_CLAIM_HOURS)
-                .catch(err => console.warn(`[Multi Game Presence] Auto claim failed: ${err.message}`));
-            claimInterval = setInterval(() => {
-                if (stopped) return;
-                if (getClaimedSet().size >= AUTO_CLAIM_COUNT) {
-                    console.log("[Multi Game Presence] All games claimed — auto-claim finished.");
+            const canAutoClaim = () => {
+                const claimedSet = getClaimedSet();
+                return claimedSet.size < AUTO_CLAIM_COUNT && GAMES.some(g => !claimedSet.has(g.id));
+            };
+            const stopAutoClaim = reason => {
+                console.log(`[Multi Game Presence] ${reason}`);
+                if (claimInterval) {
                     clearInterval(claimInterval);
                     claimInterval = null;
-                    return;
                 }
-                claim(1, AUTO_CLAIM_HOURS)
+            };
+            if (!canAutoClaim()) {
+                console.log("[Multi Game Presence] Auto-claim target already reached or no unrecorded games left.");
+            } else {
+                console.log(`[Multi Game Presence] Auto claim: 1 game/hour, ` +
+                    `${AUTO_CLAIM_COUNT === Infinity ? "all" : AUTO_CLAIM_COUNT}/${GAMES.length} total games.`);
+                claim(1, AUTO_CLAIM_HOURS, BATCH_DELAY_MS, BATCH_GAMES, { onlyUnused: true })
                     .catch(err => console.warn(`[Multi Game Presence] Auto claim failed: ${err.message}`));
-            }, 60 * 60 * 1000);
+                claimInterval = setInterval(() => {
+                    if (stopped) {
+                        stopAutoClaim("Auto-claim stopped.");
+                        return;
+                    }
+                    if (!canAutoClaim()) {
+                        stopAutoClaim("All eligible games claimed — auto-claim finished.");
+                        return;
+                    }
+                    claim(1, AUTO_CLAIM_HOURS, BATCH_DELAY_MS, BATCH_GAMES, { onlyUnused: true })
+                        .catch(err => console.warn(`[Multi Game Presence] Auto claim failed: ${err.message}`));
+                }, 60 * 60 * 1000);
+            }
         }
     } catch (err) {
         delete window[LOCK];
